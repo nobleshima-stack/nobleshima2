@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>挨拶トーンアップ・ずんだもん【判定感度調整版】</title>
+    <style>
+        :root { --main-green: #A3D900; --bg-white: #FFFFFF; --accent-pink: #FF69B4; }
+        body { font-family: 'Helvetica Neue', Arial, sans-serif; background: #f0f0f0; text-align: center; margin: 0; padding: 20px; overflow: hidden; }
+        #overlay {
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: var(--main-green); color: white; z-index: 2000;
+            display: flex; flex-direction: column; justify-content: center; align-items: center; cursor: pointer;
+        }
+        .container {
+            max-width: 800px; margin: 0 auto; background: var(--bg-white);
+            border-radius: 30px; box-shadow: 0 10px 30px rgba(0,0,0,0.1);
+            position: relative; padding: 20px; height: 90vh; display: flex; flex-direction: column;
+        }
+        .character-box { flex: 1; display: flex; justify-content: center; align-items: center; }
+        #char-img { max-height: 80%; width: auto; transition: transform 0.2s; }
+        .talking { animation: bounce 0.5s infinite; }
+        #video {
+            position: absolute; bottom: 20px; left: 20px; width: 120px; height: 90px;
+            border: 3px solid var(--main-green); border-radius: 10px; background: #000; object-fit: cover;
+        }
+        .hud { position: absolute; bottom: 20px; right: 20px; text-align: right; width: 250px; }
+        .power-meter { font-size: 2em; font-weight: bold; color: var(--main-green); }
+        .bar-container { width: 100%; height: 15px; background: #eee; border-radius: 10px; margin-top: 5px; overflow: hidden; }
+        #volume-bar { height: 100%; width: 0%; background: var(--main-green); transition: width 0.1s; }
+        .subtitle-box {
+            background: rgba(255,255,255,0.9); border: 4px solid var(--main-green);
+            border-radius: 15px; padding: 15px; margin-top: 10px; font-size: 1.2em; font-weight: bold; min-height: 60px;
+        }
+        @keyframes bounce { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-10px); } }
+        .status-badge { display: inline-block; padding: 5px 15px; border-radius: 20px; font-weight: bold; margin-bottom: 5px; background: #eee; }
+        .measuring { background: var(--accent-pink); color: white; animation: blink 0.5s infinite; }
+        @keyframes blink { 50% { opacity: 0.5; } }
+    </style>
+</head>
+<body>
+
+<div id="overlay" onclick="startSystem()">
+    <h1 style="font-size:40px;">START</h1>
+    <p>ずんだもんと挨拶修行なのだ！</p>
+</div>
+
+<div class="container">
+    <div class="character-box"><img src="zundamon.png" id="char-img" alt="ずんだもん"></div>
+    <video id="video" autoplay playsinline muted></video>
+    <div class="hud">
+        <div id="status" class="status-badge">準備中なのだ</div>
+        <div class="power-meter">音量パワー: <span id="power-val">0</span></div>
+        <div class="bar-container"><div id="volume-bar"></div></div>
+    </div>
+    <div class="subtitle-box" id="subtitle">タップして開始なのだ！</div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd"></script>
+
+<script>
+    const video = document.getElementById('video');
+    const status = document.getElementById('status');
+    const subtitle = document.getElementById('subtitle');
+    const powerVal = document.getElementById('power-val');
+    const volumeBar = document.getElementById('volume-bar');
+    const charImg = document.getElementById('char-img');
+
+    let model = null;
+    let isProcessing = false;
+    let messageIndex = 0;
+    let audioContext, analyser, dataArray;
+
+    const voiceAudios = Array.from({length: 10}, (_, i) => new Audio(`voice_${i+1}.mp3`));
+    const resultAudios = {
+        low: new Audio('result_low.mp3'),
+        mid: new Audio('result_mid.mp3'),
+        high: new Audio('result_high.mp3')
+    };
+    const scouterSE = new Audio('scouter_beep.mp3');
+    scouterSE.loop = true;
+
+    const texts = ["おはようございます。今日も一日、元気に、いきましょう！","おはようございます。笑顔で、明るい職場を、作っていきませんか？","おはようございます。いつもより少しだけ、高い声で、挨拶してみましょう！","おはようございます。今日も、気持ちの良い挨拶から、始めましょうね。","おはようございます。今日もあなたにとって、良い一日に、なりますように。","おはようございます。一生懸命なあなたのこと、応援していますね！","おはようございます。みんなの明るい声が響くと、嬉しいです！","おはようございます。新しい一歩、一緒に、踏み出していきましょうね。","おはようございます。爽やかな挨拶で、心もトーンアップ、しませんか？","おはようございます。今日も素敵な笑顔で、いってらっしゃい！"];
+
+    async function startSystem() {
+        document.getElementById('overlay').style.display = 'none';
+        [...voiceAudios, resultAudios.low, resultAudios.mid, resultAudios.high, scouterSE].forEach(a => a.load());
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+            video.srcObject = stream;
+            subtitle.innerText = "修行の準備中なのだ...";
+            model = await cocoSsd.load();
+            subtitle.innerText = "誰か来ないかなぁなのだ。";
+            status.innerText = "スタンバイなのだ";
+            audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            analyser = audioContext.createAnalyser();
+            const source = audioContext.createMediaStreamSource(stream);
+            source.connect(analyser);
+            analyser.fftSize = 256;
+            dataArray = new Uint8Array(analyser.frequencyBinCount);
+            setInterval(detect, 1000);
+        } catch (err) { alert("カメラとマイクの設定を確認してほしいのだ。"); }
+    }
+
+    async function detect() {
+        if (isProcessing || !model) return;
+        const predictions = await model.detect(video);
+        if (predictions.find(p => p.class === 'person' && p.score > 0.6)) runGreetingSequence();
+    }
+
+    async function runGreetingSequence() {
+        isProcessing = true;
+        status.innerText = "挨拶中なのだ";
+        charImg.classList.add('talking');
+        subtitle.innerText = texts[messageIndex];
+        await playAudioObject(voiceAudios[messageIndex]);
+        charImg.classList.remove('talking');
+        messageIndex = (messageIndex + 1) % 10;
+
+        status.innerText = "測定中なのだ！";
+        status.classList.add('measuring');
+        subtitle.innerText = "＼ 大きな声で挨拶するのだ！ ／";
+        scouterSE.play().catch(() => {});
+
+        let maxVol = 0;
+        const start = Date.now();
+        const measure = setInterval(() => {
+            analyser.getByteFrequencyData(dataArray);
+            let vol = dataArray.reduce((a, b) => a + b) / dataArray.length;
+            
+            // 視覚的なフィードバックを強化
+            volumeBar.style.width = Math.min(100, vol * 2.0) + "%";
+            powerVal.innerText = Math.floor(vol); 
+            
+            if (vol > maxVol) maxVol = vol;
+
+            if (Date.now() - start > 4000) {
+                clearInterval(measure);
+                scouterSE.pause();
+                scouterSE.currentTime = 0;
+                finishSequence(maxVol);
+            }
+        }, 50);
+    }
+
+    async function finishSequence(finalVol) {
+        status.classList.remove('measuring');
+        status.innerText = "判定中なのだ";
+        charImg.classList.add('talking');
+
+        let targetAudio;
+        console.log("最終音量値:", finalVol); // デバッグ用
+
+        // 【しきい値を現実的な範囲に修正】
+        // 20未満：low / 20〜45：mid / 45以上：high
+        if (finalVol < 20) { 
+            targetAudio = resultAudios.low;
+            subtitle.innerText = "もっと元気を出してほしいのだ…！";
+        } else if (finalVol < 45) {
+            targetAudio = resultAudios.mid;
+            subtitle.innerText = "いい挨拶なのだ！その調子なのだ！";
+        } else {
+            targetAudio = resultAudios.high;
+            subtitle.innerText = "最高なのだ！ずんだもんに負けてないのだ！";
+        }
+
+        await playAudioObject(targetAudio);
+        charImg.classList.remove('talking');
+        subtitle.innerText = "修行完了！少し休憩なのだ。";
+
+        setTimeout(() => {
+            isProcessing = false;
+            status.innerText = "スタンバイなのだ";
+            powerVal.innerText = "0";
+            volumeBar.style.width = "0%";
+            subtitle.innerText = "挨拶を待ってるのだ！";
+        }, 5000); // 休憩時間を少し短縮してテンポを上げました
+    }
+
+    function playAudioObject(audio) {
+        return new Promise((resolve) => {
+            if(!audio) return resolve();
+            audio.currentTime = 0;
+            const onEnded = () => {
+                audio.removeEventListener('ended', onEnded);
+                audio.removeEventListener('error', onError);
+                resolve();
+            };
+            const onError = () => {
+                console.error("Audio error");
+                audio.removeEventListener('ended', onEnded);
+                audio.removeEventListener('error', onError);
+                resolve();
+            };
+            audio.addEventListener('ended', onEnded);
+            audio.addEventListener('error', onError);
+            audio.play().catch(err => { resolve(); });
+        });
+    }
+</script>
+</body>
+</html>
